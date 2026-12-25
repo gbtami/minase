@@ -14,7 +14,11 @@ on:
         default: master
         type: string
       publish:
-        description: Publish the tested binaries and network as a GitHub release
+        description: Publish the binaries and network as a GitHub release
+        default: false
+        type: boolean
+      test_apple_silicon:
+        description: Also run a native Apple Silicon search independently of publication
         default: false
         type: boolean
 
@@ -69,8 +73,6 @@ jobs:
             asset: minase-windows-amd64.exe
           - runner: macos-15-intel
             asset: minase-osx-x86_64
-          - runner: macos-15
-            asset: minase-osx-arm64
     steps:
       - uses: actions/checkout@v7
         with:
@@ -105,6 +107,46 @@ jobs:
           name: ${{ matrix.asset }}
           path: ${{ matrix.asset }}
           if-no-files-found: error
+      - name: Cross-compile for Apple Silicon and check the linked libraries
+        if: runner.os == 'macOS'
+        env:
+          RUSTFLAGS: "-C strip=symbols"
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo build --release --locked -p minase --bin minase --target aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/minase minase-osx-arm64
+          lipo -verify_arch arm64 minase-osx-arm64
+          otool -L minase-osx-arm64 | tee libraries.txt
+          awk 'NR > 1 && $1 !~ "^/(usr/lib/|System/Library/)" { exit 1 } END { if (NR < 2) exit 1 }' libraries.txt
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'macOS'
+        with:
+          name: minase-osx-arm64
+          path: minase-osx-arm64
+          if-no-files-found: error
+
+  apple-silicon-search:
+    if: github.event_name == 'workflow_dispatch' && inputs.test_apple_silicon
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          name: minase-osx-arm64
+      - uses: actions/download-artifact@v8
+        with:
+          name: network
+      - name: Verify the cross-compiled binary on Apple Silicon
+        run: |
+          chmod +x minase-osx-arm64
+          python scripts/ci/fishnet_smoke.py minase-osx-arm64 "$NET" "$NET_SHA256"
 
   release:
     if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/master'
@@ -117,7 +159,7 @@ jobs:
         with:
           path: assets
           merge-multiple: true
-      - name: Publish the tested engines, network and checksums
+      - name: Publish the engines, network and checksums
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -126,10 +168,12 @@ jobs:
         run: |
           cd assets
           echo "$NET_SHA256  $NET" | sha256sum --check
+          test -s minase-osx-arm64
           sha256sum minase-* > SHA256SUMS
           cat > ../notes.md <<EOF
           Chu Shogi engines for [fairyfishnet](https://github.com/gbtami/fairyfishnet).
-          Each binary passed a USI search with the bundled lishogi network.
+          Linux, Windows and Intel Mac binaries passed a USI search with the bundled lishogi network.
+          The Apple Silicon binary was cross-compiled on an Intel Mac and checked for ARM64 architecture and system library dependencies.
 
           * [Minase $VERSION source](https://github.com/$GH_REPO/tree/$SOURCE) by stepney141, [GPL-3.0-or-later](https://github.com/$GH_REPO/blob/$SOURCE/crates/minase/COPYING).
           * [minase-nets by stepney141](https://huggingface.co/stepney141/minase-nets/tree/$NET_REV), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The network is unmodified.
