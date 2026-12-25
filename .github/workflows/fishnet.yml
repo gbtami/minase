@@ -1,0 +1,138 @@
+name: Fishnet binaries
+run-name: Fishnet binaries for ${{ inputs.source_ref || github.sha }}
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/fishnet.yml
+      - scripts/ci/fishnet_smoke.py
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Minase branch, tag or commit to build
+        required: true
+        default: master
+        type: string
+      publish:
+        description: Publish the tested binaries and network as a GitHub release
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  NET: minase-nnue-direct_a_128-lishogi-20261215-546d2085.nnue
+  NET_SHA256: 546d2085eeadd7bf54f4e2d3dbe777cdbf6e77698ce3187377b17a2cf3f483c7
+  NET_REV: c26d6297bfec48871bbba835caf912d7fa35216d
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
+      - name: Resolve one source commit for all platforms
+        id: source
+        run: |
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          python3 -c 'import tomllib; print("version=" + tomllib.load(open("crates/minase/Cargo.toml", "rb"))["package"]["version"])' >> "$GITHUB_OUTPUT"
+      - name: Fetch and verify the lishogi network
+        run: |
+          curl --fail --location --retry 3 --max-time 120 \
+            "https://huggingface.co/stepney141/minase-nets/resolve/$NET_REV/nnue/a/$NET" -o "$NET"
+          echo "$NET_SHA256  $NET" | sha256sum --check
+      - uses: actions/upload-artifact@v7
+        with:
+          name: network
+          path: ${{ env.NET }}
+          if-no-files-found: error
+
+  build:
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            asset: minase-linux-x86_64
+          - runner: ubuntu-24.04-arm
+            asset: minase-linux-aarch64
+          - runner: windows-2022
+            asset: minase-windows-amd64.exe
+          - runner: macos-15-intel
+            asset: minase-osx-x86_64
+          - runner: macos-15
+            asset: minase-osx-arm64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci/fishnet_smoke.py
+          sparse-checkout-cone-mode: false
+          path: fishnet-ci
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          name: network
+      - name: Build a portable native binary
+        shell: bash
+        env:
+          # Override .cargo/config.toml's target-cpu=native with the target baseline.
+          RUSTFLAGS: "-C strip=symbols"
+        run: |
+          cargo build --release --locked -p minase --bin minase
+          cp "target/release/minase${{ runner.os == 'Windows' && '.exe' || '' }}" "${{ matrix.asset }}"
+      - name: Verify USI, load the network and search
+        run: python fishnet-ci/scripts/ci/fishnet_smoke.py "${{ matrix.asset }}" "${{ env.NET }}" "${{ env.NET_SHA256 }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/master'
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Publish the tested engines, network and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE: ${{ needs.prepare.outputs.sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cd assets
+          echo "$NET_SHA256  $NET" | sha256sum --check
+          sha256sum minase-* > SHA256SUMS
+          cat > ../notes.md <<EOF
+          Chu Shogi engines for [fairyfishnet](https://github.com/gbtami/fairyfishnet).
+          Each binary passed a USI search with the bundled lishogi network.
+
+          * [Minase $VERSION source](https://github.com/$GH_REPO/tree/$SOURCE) by stepney141, [GPL-3.0-or-later](https://github.com/$GH_REPO/blob/$SOURCE/crates/minase/COPYING).
+          * [minase-nets by stepney141](https://huggingface.co/stepney141/minase-nets/tree/$NET_REV), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The network is unmodified.
+          EOF
+          gh release create "fishnet-${SOURCE:0:12}" --target "$SOURCE" --latest \
+            --title "Minase $VERSION for fishnet" --notes-file ../notes.md SHA256SUMS minase-*
