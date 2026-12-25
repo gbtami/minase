@@ -115,7 +115,7 @@ jobs:
           rustup target add aarch64-apple-darwin
           cargo build --release --locked -p minase --bin minase --target aarch64-apple-darwin
           cp target/aarch64-apple-darwin/release/minase minase-osx-arm64
-          lipo -verify_arch arm64 minase-osx-arm64
+          lipo minase-osx-arm64 -verify_arch arm64
           otool -L minase-osx-arm64 | tee libraries.txt
           awk 'NR > 1 && $1 !~ "^/(usr/lib/|System/Library/)" { exit 1 } END { if (NR < 2) exit 1 }' libraries.txt
       - uses: actions/upload-artifact@v7
